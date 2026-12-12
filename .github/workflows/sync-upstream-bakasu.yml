@@ -1,0 +1,308 @@
+name: Sync Upstream Kernel & BakaSU Stack
+
+on:
+  workflow_dispatch:
+    inputs:
+      lineage_ref:
+        description: "LineageOS/android_kernel_oneplus_sm8750 branch or commit"
+        required: false
+        default: "lineage-24.0"
+      builder_ref:
+        description: "meanlint/oneplus-ace6-ktm-bakasu-kernel branch or commit"
+        required: false
+        default: "main"
+      bakasu_ref:
+        description: "Baka-SU/BakaSU branch/tag/commit"
+        required: false
+        default: "main"
+      susfs_branch:
+        description: "simonpunk/susfs4ksu branch"
+        required: false
+        default: "gki-android15-6.6"
+      dry_run:
+        description: "Run full patch + Kconfig verification without pushing"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    # Weekly on Sunday 22:00 UTC (2h after oneplus-ace6-ktm-bakasu-kernel CI)
+    - cron: "0 22 * * 0"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-bakasu-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync & Verify seventeen-bakasu
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout yaap-ktm/kernel_oneplus_sm8750 (seventeen-bakasu)
+        uses: actions/checkout@v4
+        with:
+          path: repo
+          fetch-depth: 1
+
+      - name: Install Kconfig & sync dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex make patch rsync git curl python3 \
+            gcc-aarch64-linux-gnu clang lld llvm
+
+      - name: Clone all latest upstream sources
+        env:
+          LINEAGE_REF: ${{ inputs.lineage_ref || 'lineage-24.0' }}
+          BUILDER_REF: ${{ inputs.builder_ref || 'main' }}
+          SUSFS_BRANCH: ${{ inputs.susfs_branch || 'gki-android15-6.6' }}
+        run: |
+          WORK=/tmp/ksync
+          rm -rf "$WORK" && mkdir -p "$WORK"
+          cd "$WORK"
+
+          echo "=== Cloning LineageOS kernel (${LINEAGE_REF}) ==="
+          mkdir -p upstream_kernel
+          git -C upstream_kernel init -q
+          git -C upstream_kernel remote add origin https://github.com/LineageOS/android_kernel_oneplus_sm8750.git
+          git -C upstream_kernel fetch --depth 1 origin "$LINEAGE_REF"
+          git -C upstream_kernel checkout -q FETCH_HEAD
+          LINEAGE_SHA=$(git -C upstream_kernel rev-parse --short=9 HEAD)
+          echo "LINEAGE_SHA=$LINEAGE_SHA" >> "$GITHUB_ENV"
+
+          echo "=== Cloning meanlint/oneplus-ace6-ktm-bakasu-kernel (${BUILDER_REF}) ==="
+          git clone --depth 1 -b "$BUILDER_REF" https://github.com/meanlint/oneplus-ace6-ktm-bakasu-kernel.git builder
+          BUILDER_SHA=$(git -C builder rev-parse --short=7 HEAD)
+          echo "BUILDER_SHA=$BUILDER_SHA" >> "$GITHUB_ENV"
+
+          echo "=== Cloning SuSFS, kernel_patches, Droidspaces, AmneziaWG, zstd ==="
+          git clone --depth 1 -b "$SUSFS_BRANCH" https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
+          git clone --depth 1 https://github.com/WildKernels/kernel_patches.git kernel_patches
+          git clone --depth 1 https://github.com/ravindu644/Droidspaces-OSS.git Droidspaces-OSS
+          git clone --depth 1 https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git amneziawg
+          git clone --depth 1 -b v1.5.7 https://github.com/facebook/zstd.git zstd-1.5.7
+
+          echo "SUSFS_SHA=$(git -C susfs4ksu rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+          echo "KPATCH_SHA=$(git -C kernel_patches rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+          echo "DS_SHA=$(git -C Droidspaces-OSS rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+          echo "AWG_SHA=$(git -C amneziawg rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+
+      - name: Apply builder scripts/apply_susfs.sh & YAAP inline adaptations
+        env:
+          BAKASU_REF: ${{ inputs.bakasu_ref || 'main' }}
+          SUSFS_BRANCH: ${{ inputs.susfs_branch || 'gki-android15-6.6' }}
+          AMNEZIAWG_DIR: /tmp/ksync/amneziawg
+          ZSTD_DIR: /tmp/ksync/zstd-1.5.7
+          ENABLE_BBG: "true"
+          ENABLE_NOMOUNT: "true"
+          ENABLE_NTSYNC: "true"
+          ENABLE_DROIDSPACES: "true"
+          ENABLE_EXTRA_FS: "true"
+          ENABLE_STEALTH_HARDENING: "true"
+          ENABLE_PERF_TWEAKS: "true"
+          ENABLE_AMNEZIAWG: "true"
+          ENABLE_ZSTD_157: "true"
+          ENABLE_KPM: "false"
+        run: |
+          WORK=/tmp/ksync
+          KDIR="$WORK/upstream_kernel"
+          REPO_DIR="${GITHUB_WORKSPACE}/repo"
+
+          # Preserve original pogo_common.h symlink target before running apply_susfs.sh
+          POGO_LINK=""
+          if [ -L "$KDIR/include/linux/pogo_common.h" ]; then
+            POGO_LINK=$(readlink "$KDIR/include/linux/pogo_common.h")
+          fi
+
+          chmod +x "$WORK/builder/scripts/apply_susfs.sh" "$WORK/builder/scripts/integrate_amneziawg.sh"
+          bash "$WORK/builder/scripts/apply_susfs.sh" \
+            "$KDIR" \
+            "$WORK/builder/configs/ktm_6.6.144_base_defconfig" \
+            "$WORK/susfs4ksu" \
+            "$WORK/kernel_patches" \
+            "$WORK/Droidspaces-OSS"
+
+          # Record exact BakaSU / NoMount / BBG SHAs before stripping nested .git dirs
+          cd "$KDIR"
+          if [ -f KernelSU/.git/shallow ]; then
+            git -C KernelSU fetch --unshallow -q || true
+          fi
+          KSU_LOCAL_VERSION=$(git -C KernelSU rev-list --count HEAD)
+          KSU_TAG_NAME=$(git -C KernelSU describe --tags --abbrev=0 2>/dev/null || echo "v4.2.0")
+          KSU_COMMIT_SHA=$(git -C KernelSU rev-parse --short=8 HEAD)
+          KSU_BRANCH_NAME=$(git -C KernelSU branch --show-current 2>/dev/null || echo "$BAKASU_REF")
+          [ -n "$KSU_BRANCH_NAME" ] || KSU_BRANCH_NAME="$BAKASU_REF"
+          BBG_SHA=$(git -C Baseband-guard rev-parse --short=7 HEAD 2>/dev/null || echo "main")
+          NOMOUNT_SHA=$(git -C NoMount rev-parse --short=7 HEAD 2>/dev/null || echo "dev")
+
+          echo "KSU_COMMIT_SHA=$KSU_COMMIT_SHA" >> "$GITHUB_ENV"
+          echo "KSU_TAG_NAME=$KSU_TAG_NAME" >> "$GITHUB_ENV"
+          echo "KSU_LOCAL_VERSION=$KSU_LOCAL_VERSION" >> "$GITHUB_ENV"
+          echo "BBG_SHA=$BBG_SHA" >> "$GITHUB_ENV"
+          echo "NOMOUNT_SHA=$NOMOUNT_SHA" >> "$GITHUB_ENV"
+
+          # 1. Patch KernelSU/kernel/Kbuild for vendored in-tree build (no nested .git)
+          python3 - "$KDIR/KernelSU/kernel/Kbuild" "$KSU_LOCAL_VERSION" "$KSU_TAG_NAME" "$KSU_COMMIT_SHA" "$KSU_BRANCH_NAME" <<'PYEOF'
+          import re, sys
+          path, local_ver, tag, sha, branch = sys.argv[1:6]
+          with open(path, "r", encoding="utf-8") as f:
+              s = f.read()
+
+          err_block = re.compile(
+              r'ifeq \(\$\(LOCAL_GIT_EXISTS\),0\)\n.*?endif\n+',
+              re.DOTALL,
+          )
+          assert err_block.search(s), "Expected LOCAL_GIT_EXISTS == 0 error block in KernelSU/kernel/Kbuild!"
+          s = err_block.sub("", s, count=1)
+
+          git_ver_start = '$(shell cd $(KSU_SRC); [ -f ../.git/shallow ] && $(GIT_BIN) fetch --unshallow)'
+          git_ver_end_pat = re.compile(r'(KSU_BRANCH_NAME := .*?\n)')
+          assert git_ver_start in s, "Expected git version block start in KernelSU/kernel/Kbuild!"
+          s = s.replace(git_ver_start, "ifeq ($(LOCAL_GIT_EXISTS),1)\n" + git_ver_start, 1)
+
+          fallback = (
+              "else\n"
+              "# Vendored in-tree build (no nested .git submodule)\n"
+              f"KSU_LOCAL_VERSION := {local_ver}\n"
+              "KSU_VERSION := $(shell expr 30000 + $(KSU_LOCAL_VERSION) + 700)\n"
+              f"KSU_TAG_NAME    := {tag}\n"
+              f"KSU_COMMIT_SHA  := {sha}\n"
+              f"KSU_BRANCH_NAME := {branch}\n"
+              "endif\n"
+          )
+          s, n = git_ver_end_pat.subn(r"\1" + fallback, s, count=1)
+          assert n == 1, "Failed to insert vendored fallback in KernelSU/kernel/Kbuild!"
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(s)
+          print(f"Patched KernelSU/kernel/Kbuild fallback: {local_ver} / {tag} / {sha} ({branch})")
+          PYEOF
+
+          # 2. Extract latest CONFIG_FAKE_DISABLE from builder workflow and set default in kernel/Makefile
+          python3 - "$KDIR/kernel/Makefile" "$WORK/builder/.github/workflows/build.yml" <<'PYEOF'
+          import re, sys
+          mk_path, wf_path = sys.argv[1:3]
+          with open(wf_path, "r", encoding="utf-8") as f:
+              wf = f.read()
+          m = re.search(r'export CONFIG_FAKE_DISABLE="([^"]+)"', wf)
+          assert m, "CONFIG_FAKE_DISABLE list not found in builder build.yml!"
+          fake_list = m.group(1).strip()
+
+          with open(mk_path, "r", encoding="utf-8") as f:
+              mk = f.read()
+          target = "CONFIG_FAKE_DISABLE ?=\n"
+          assert target in mk, "CONFIG_FAKE_DISABLE ?= not found in kernel/Makefile!"
+          mk = mk.replace(target, f"CONFIG_FAKE_DISABLE ?= {fake_list}\n", 1)
+          with open(mk_path, "w", encoding="utf-8") as f:
+              f.write(mk)
+          print(f"Set default CONFIG_FAKE_DISABLE ({len(fake_list.split())} entries) in kernel/Makefile")
+          PYEOF
+
+          # 3. Ensure SUSFS_LOGI_RL / SUSFS_LOGE_RL stubs exist when logging is disabled
+          python3 - "$KDIR/fs/susfs.c" <<'PYEOF'
+          import sys
+          p = sys.argv[1]
+          with open(p, "r", encoding="utf-8") as f:
+              s = f.read()
+          if "#define SUSFS_LOGI_RL" not in s and "#define SUSFS_LOGI(fmt, ...)" in s:
+              s = s.replace(
+                  "#define SUSFS_LOGI(fmt, ...)\n#define SUSFS_LOGE(fmt, ...)",
+                  "#define SUSFS_LOGI(fmt, ...)\n#define SUSFS_LOGE(fmt, ...)\n#define SUSFS_LOGI_RL(fmt, ...)\n#define SUSFS_LOGE_RL(fmt, ...)",
+                  1,
+              )
+              with open(p, "w", encoding="utf-8") as f:
+                  f.write(s)
+              print("Added SUSFS_LOGI_RL/SUSFS_LOGE_RL no-log stubs to fs/susfs.c")
+          PYEOF
+
+          # 4. Restore pogo_common.h symlink if zstd sed-i touched it
+          if [ -n "$POGO_LINK" ] && [ ! -L "$KDIR/include/linux/pogo_common.h" ]; then
+            rm -f "$KDIR/include/linux/pogo_common.h"
+            ln -s "$POGO_LINK" "$KDIR/include/linux/pogo_common.h"
+            echo "Restored symlink include/linux/pogo_common.h -> $POGO_LINK"
+          fi
+
+          # 5. Install YAAP inline bakasu.config & clean build artifacts / nested .git / .orig
+          cp -f "$REPO_DIR/arch/arm64/configs/vendor/oplus/bakasu.config" \
+                "$KDIR/arch/arm64/configs/vendor/oplus/bakasu.config"
+
+          rm -rf "$KDIR/out"
+          find "$KDIR" -mindepth 2 -name ".git" -exec rm -rf {} + 2>/dev/null || true
+          find "$KDIR" -mindepth 2 -name ".github" -exec rm -rf {} + 2>/dev/null || true
+          find "$KDIR" \( -name "*.orig" -o -name "*.rej" \) -not -path "$KDIR/.git/*" -delete
+
+          # Sanity assertions
+          test -z "$(find "$KDIR" -name '*.rej' -not -path "$KDIR/.git/*")"
+          test -z "$(find "$KDIR" -mindepth 2 -name '.git')"
+          test -L "$KDIR/fs/nomount"
+
+      - name: Verify YAAP 17 Kconfig merge gate
+        run: |
+          KDIR=/tmp/ksync/upstream_kernel
+          KOUT=/tmp/ksync/kcfg_out
+          rm -rf "$KOUT" && mkdir -p "$KOUT"
+          make -C "$KDIR" -s O="$KOUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            gki_defconfig vendor/sun_perf.config vendor/oplus/sun_perf.config vendor/oplus/bakasu.config
+
+          echo "=== Verified merged .config flags ==="
+          grep -E "^CONFIG_(KSU|KSU_SUSFS|KSU_SUSFS_ENABLE_LOG|BBG|NOMOUNT|NTSYNC|AMNEZIAWG|WIREGUARD|USER_NS|SYSVIPC|PID_NS|NTFS3_FS|SQUASHFS|NET_SCH_CAKE)=" "$KOUT/.config"
+          grep -E "^CONFIG_LSM=" "$KOUT/.config"
+
+          for flag in \
+            CONFIG_KSU=y \
+            CONFIG_KSU_SUSFS=y \
+            CONFIG_BBG=y \
+            CONFIG_NOMOUNT=y \
+            CONFIG_NTSYNC=y \
+            CONFIG_AMNEZIAWG=y \
+            CONFIG_WIREGUARD=y \
+            CONFIG_USER_NS=y \
+            CONFIG_SYSVIPC=y \
+            CONFIG_PID_NS=y; do
+            grep -qx "$flag" "$KOUT/.config" || { echo "::error::Missing $flag in merged .config!"; exit 1; }
+          done
+          grep -q '^CONFIG_LSM=".*baseband_guard.*"' "$KOUT/.config" || { echo "::error::baseband_guard missing from CONFIG_LSM!"; exit 1; }
+          rm -rf "$KOUT"
+
+      - name: Sync tree into seventeen-bakasu and commit if changed
+        env:
+          DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
+        run: |
+          KDIR=/tmp/ksync/upstream_kernel
+          REPO_DIR="${GITHUB_WORKSPACE}/repo"
+
+          # Sync everything EXCEPT .git and .github/ (keeps workflow untouched so GITHUB_TOKEN can push!)
+          rsync -a --delete --exclude='.git' --exclude='.github/' "$KDIR/" "$REPO_DIR/"
+
+          cd "$REPO_DIR"
+          git status --short | head -n 40
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "Already up-to-date with all upstreams; nothing to commit."
+            exit 0
+          fi
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "DRY_RUN=true: verified changes cleanly; skipping commit & push."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Sync upstream kernel & BakaSU stack ($(date -u +%Y-%m-%d))
+
+          - LineageOS/android_kernel_oneplus_sm8750: ${LINEAGE_SHA}
+          - meanlint/oneplus-ace6-ktm-bakasu-kernel: ${BUILDER_SHA}
+          - BakaSU: ${KSU_COMMIT_SHA} (${KSU_TAG_NAME}, rev ${KSU_LOCAL_VERSION})
+          - SuSFS: ${SUSFS_SHA}
+          - Baseband-guard: ${BBG_SHA}
+          - NoMount: ${NOMOUNT_SHA}
+          - kernel_patches: ${KPATCH_SHA}
+          - Droidspaces-OSS: ${DS_SHA}
+          - AmneziaWG: ${AWG_SHA}
+          - zstd: v1.5.7"
+
+          git push origin HEAD:seventeen-bakasu
+          echo "Successfully pushed updated seventeen-bakasu!"

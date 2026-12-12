@@ -41,7 +41,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout yaap-ktm/kernel_oneplus_sm8750 (seventeen-bakasu)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           path: repo
           fetch-depth: 1
@@ -110,10 +110,12 @@ jobs:
           KDIR="$WORK/upstream_kernel"
           REPO_DIR="${GITHUB_WORKSPACE}/repo"
 
-          # Preserve original pogo_common.h symlink target before running apply_susfs.sh
+          # Preserve and temporarily move dangling pogo_common.h symlink before apply_susfs.sh
+          # (avoids sed -i failing on dangling symlink when sm8750-modules is not checked out)
           POGO_LINK=""
           if [ -L "$KDIR/include/linux/pogo_common.h" ]; then
             POGO_LINK=$(readlink "$KDIR/include/linux/pogo_common.h")
+            rm -f "$KDIR/include/linux/pogo_common.h"
           fi
 
           chmod +x "$WORK/builder/scripts/apply_susfs.sh" "$WORK/builder/scripts/integrate_amneziawg.sh"

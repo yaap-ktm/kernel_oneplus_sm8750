@@ -165,8 +165,8 @@ jobs:
                   continue
               if not active_cond or not line.startswith("git clone "):
                   continue
-              # Skip sm8750-modules (handled separately by YAAP manifest ktm.xml)
-              if "sm8750-modules" in line or "AnyKernel3" in line:
+              # Skip AnyKernel3 (not needed for ROM inline kernel sync; keep sm8750-modules for Kconfig symlinks!)
+              if "AnyKernel3" in line:
                   continue
               # Expand $VAR references safely
               expanded = re.sub(r'"\$([A-Za-z0-9_]+)"', lambda mo: shlex.quote(clone_env.get(mo.group(1), "")), line)

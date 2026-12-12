@@ -97,26 +97,29 @@ jobs:
           input_defaults["susfs_branch"] = os.environ.get("SUSFS_BRANCH", input_defaults.get("susfs_branch", "gki-android15-6.6"))
           input_defaults["bakasu_ref"] = os.environ.get("BAKASU_REF", input_defaults.get("bakasu_ref", "main"))
 
+          OPEN_EXPR = "$" + "{{"
+          CLOSE_EXPR = "}}"
+
           def eval_expr(val):
               s = str(val)
-              # Replace ${{ github.workspace }} -> work
-              s = s.replace("${{ github.workspace }}", work)
-              # Boolean patterns like ${{ inputs.enable_foo != false && 'true' || 'false' }}
-              m = re.fullmatch(r"\$\{\{\s*inputs\.([A-Za-z0-9_]+)\s*!=\s*false\s*&&\s*'true'\s*\|\|\s*'false'\s*\}\}", s.strip())
+              # Replace github.workspace without letting outer Actions expand the pattern
+              s = re.sub(re.escape(OPEN_EXPR) + r"\s*github\.workspace\s*" + re.escape(CLOSE_EXPR), work, s)
+              # Boolean patterns: inputs.enable_foo != false && 'true' || 'false'
+              m = re.fullmatch(re.escape(OPEN_EXPR) + r"\s*inputs\.([A-Za-z0-9_]+)\s*!=\s*false\s*&&\s*'true'\s*\|\|\s*'false'\s*" + re.escape(CLOSE_EXPR), s.strip())
               if m:
                   return "true" if input_defaults.get(m.group(1), True) is not False else "false"
-              m = re.fullmatch(r"\$\{\{\s*inputs\.([A-Za-z0-9_]+)\s*==\s*true\s*&&\s*'true'\s*\|\|\s*'false'\s*\}\}", s.strip())
+              m = re.fullmatch(re.escape(OPEN_EXPR) + r"\s*inputs\.([A-Za-z0-9_]+)\s*==\s*true\s*&&\s*'true'\s*\|\|\s*'false'\s*" + re.escape(CLOSE_EXPR), s.strip())
               if m:
                   return "true" if input_defaults.get(m.group(1), False) is True else "false"
-              # Fallback patterns like ${{ inputs.foo || 'bar' }}
+              # Fallback patterns: inputs.foo || 'bar'
               def repl_or(mo):
                   key, fallback = mo.group(1), mo.group(2)
                   return str(input_defaults.get(key) or fallback)
-              s = re.sub(r"\$\{\{\s*inputs\.([A-Za-z0-9_]+)\s*\|\|\s*'([^']*)'\s*\}\}", repl_or, s)
+              s = re.sub(re.escape(OPEN_EXPR) + r"\s*inputs\.([A-Za-z0-9_]+)\s*\|\|\s*'([^']*)'\s*" + re.escape(CLOSE_EXPR), repl_or, s)
               def repl_plain(mo):
                   key = mo.group(1)
                   return str(input_defaults.get(key, ""))
-              s = re.sub(r"\$\{\{\s*inputs\.([A-Za-z0-9_]+)\s*\}\}", repl_plain, s)
+              s = re.sub(re.escape(OPEN_EXPR) + r"\s*inputs\.([A-Za-z0-9_]+)\s*" + re.escape(CLOSE_EXPR), repl_plain, s)
               return s
 
           steps = wf["jobs"]["build"]["steps"]

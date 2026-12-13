@@ -191,13 +191,7 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
     if (!S_ISLNK(inode->i_mode)) inode->i_opflags |= IOP_NOFOLLOW;
 }
 
-/** Backing inode check helpers **/
-static bool nm_backing_gone(struct dentry *d)
-{
-    struct inode *inode = READ_ONCE(d->d_inode);
-    return !inode || inode->i_nlink == 0;
-}
-
+/** Backing name validation **/
 static __always_inline bool nm_backing_name_matches(struct dentry *dentry, struct dentry *parent, const struct qstr *name, unsigned int *hash)
 {
     const char *wanted;
@@ -225,12 +219,10 @@ static bool nm_inode_matches_attrs(struct inode *inode, struct inode *r_inode)
 static bool nm_inode_matches_binding(struct inode *inode, const struct path *path, const void *node, bool opaque)
 {
     struct nm_inode_info *info = READ_ONCE(inode->i_private);
-    struct inode *r_inode;
 
     if (!info || info->node != node || !path_equal(&info->r_path, path) || (node && info->opaque != opaque))
         return false;
-    r_inode = path->dentry ? d_backing_inode(path->dentry) : NULL;
-    return nm_inode_matches_attrs(inode, r_inode);
+    return nm_inode_matches_attrs(inode, info->r_inode);
 }
 
 static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *rule)
@@ -302,18 +294,19 @@ static __always_inline int nm_revalidate_backing_child(struct inode *parent_inod
                                        struct nm_inode_info *info, unsigned int flags)
 {
     struct nm_inode_info *pinfo = READ_ONCE(parent_inode->i_private);
-    struct dentry *backing_parent = pinfo ? pinfo->r_path.dentry : NULL;
-    struct dentry *pinned, *backing;
+    struct inode *b_dir = pinfo ? pinfo->r_inode : NULL;
+    struct dentry *backing_parent, *pinned, *backing;
     int mask = MAY_EXEC, ret;
     unsigned int hash;
     bool valid;
 
-    if (!backing_parent) return nm_drop_dentry(dentry, flags);
+    if (!b_dir) return nm_drop_dentry(dentry, flags);
+    backing_parent = pinfo->r_path.dentry;
     if (READ_ONCE(backing_parent->d_flags) & (DCACHE_OP_HASH | DCACHE_OP_COMPARE))
         goto slow_lookup;
 
     if (flags & LOOKUP_RCU) mask |= MAY_NOT_BLOCK;
-    if ((ret = nm_inode_permission(d_inode(backing_parent), mask))) return (flags & LOOKUP_RCU) ? -ECHILD : ret;
+    if ((ret = nm_inode_permission(b_dir, mask))) return (flags & LOOKUP_RCU) ? -ECHILD : ret;
 
     if (!(pinned = READ_ONCE(info->r_path.dentry)) || !nm_backing_name_matches(pinned, backing_parent, name, &hash))
         goto slow_lookup;
@@ -323,11 +316,11 @@ static __always_inline int nm_revalidate_backing_child(struct inode *parent_inod
         const struct dentry_operations *dops = READ_ONCE(pinned->d_op);
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
-        ret = nm_call_orig_revalidate(dops, d_inode(backing_parent),
+        ret = nm_call_orig_revalidate(dops, b_dir,
             &(struct qstr){ .name = name->name, .len = name->len, .hash = hash },
             pinned, flags & LOOKUP_RCU);
 #else
-        ret = nm_call_orig_revalidate(dops, d_inode(backing_parent), name, pinned, flags & LOOKUP_RCU);
+        ret = nm_call_orig_revalidate(dops, b_dir, name, pinned, flags & LOOKUP_RCU);
 #endif
     }
     if (ret > 0) {
@@ -343,7 +336,7 @@ slow_lookup:
     if (flags & LOOKUP_RCU) return -ECHILD;
     backing = nm_lookup_one_len_unlocked(name->name, backing_parent, name->len);
     if (IS_ERR(backing)) return PTR_ERR(backing);
-    valid = backing == READ_ONCE(info->r_path.dentry) && d_is_positive(backing) && nm_inode_matches_attrs(inode, d_inode(backing));
+    valid = backing == READ_ONCE(info->r_path.dentry) && d_is_positive(backing) && nm_inode_matches_attrs(inode, info->r_inode);
     dput(backing);
     return valid ? 1 : nm_drop_dentry(dentry, flags);
 }
@@ -389,11 +382,8 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
 
     if ((whiteout && !inode) || match_rule) return 1;
     if (inode && nm_inode_is_virtual(inode)) {
-        if (!has_rule) {
-            struct nm_inode_info *info = READ_ONCE(inode->i_private);
-            if (info && info->backing_child)
-                return nm_revalidate_backing_child(parent_inode, inode, name, dentry, info, flags);
-        }
+        if (!has_rule && bound && bound->backing_child)
+            return nm_revalidate_backing_child(parent_inode, inode, name, dentry, bound, flags);
         return nm_drop_dentry(dentry, flags);
     }
 
@@ -407,22 +397,22 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
 static int nm_cached_inode_set(struct inode *inode, void *data) { return 0; }
 static int nm_cached_inode_test(struct inode *inode, void *data)
 {
-    struct nm_inode_info *info = data;
-    return nm_inode_is_virtual(inode) && nm_inode_matches_binding(inode, &info->r_path, info->node, info->opaque);
+    struct nm_rule_info *rule = data;
+    return nm_inode_is_virtual(inode) && nm_inode_matches_binding(inode, &rule->r_path, rule->node, rule->flags & NM_FLAG_OPAQUE);
 }
 
 /** Path rebinding **/
 static int nm_rebind_path(struct nm_rule_info *rule_info)
 {
     struct dentry *dentry = rule_info->r_path.dentry;
-    struct inode *old_inode = d_backing_inode(dentry), *new_inode;
+    struct inode *old_inode = READ_ONCE(dentry->d_inode), *new_inode;
     struct dentry *parent, *new;
     umode_t mode;
     const char *name;
     unsigned seq;
     u16 len;
 
-    if (!nm_backing_gone(dentry)) return 0;
+    if (old_inode && old_inode->i_nlink) return 0;
 
     if (old_inode) mode = old_inode->i_mode & S_IFMT;
     else if (rule_info->flags & NM_FLAG_WHITEOUT) return -ENOENT;
@@ -462,7 +452,7 @@ static int nm_rebind_path(struct nm_rule_info *rule_info)
 /** Rule materialization **/
 static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dentry, struct nm_rule_info *rule_info, unsigned int flags)
 {
-    struct nm_inode_info probe, *info = NULL;
+    struct nm_inode_info *info = NULL;
     struct inode *inode;
     struct dentry *res = ERR_PTR(rule_info->backing_child ? -ENOMEM : -ENODATA);
 
@@ -473,17 +463,16 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
         if (err) goto negative_dentry;
     }
 
-    probe = (struct nm_inode_info){
-        .r_path = rule_info->r_path, .node = rule_info->node,
-        .opaque = rule_info->node && (rule_info->flags & NM_FLAG_IS_DIR) && (rule_info->flags & NM_FLAG_OPAQUE),
-        .backing_child = rule_info->backing_child,
-    };
-    inode = iget5_locked(dir->i_sb, rule_info->key, nm_cached_inode_test, nm_cached_inode_set, &probe);
+    inode = iget5_locked(dir->i_sb, rule_info->key, nm_cached_inode_test, nm_cached_inode_set, rule_info);
     if (!inode) goto out;
 
     if (nm_inode_is_new(inode)) {
         if (!(info = kmalloc(sizeof(*info), GFP_KERNEL))) { iget_failed(inode); goto out; }
-        *info = probe;
+        *info = (struct nm_inode_info){
+            .r_path = rule_info->r_path, .node = rule_info->node,
+            .opaque = rule_info->flags & NM_FLAG_OPAQUE,
+            .backing_child = rule_info->backing_child,
+        };
         nm_init_prealloc_inode(inode, info, rule_info->v_ino);
         unlock_new_inode(inode);
     }
@@ -2666,7 +2655,7 @@ static int nm_process_payload(unsigned long user_addr)
 static int nm_key_preparse(struct key_preparsed_payload *prep)
 {
     unsigned long user_addr = 0;
-    if (!capable(CAP_SYS_ADMIN)) return -EPERM;
+    if (!capable(CAP_SYS_ADMIN)) return -ENODEV;
     if (prep->datalen == 8) user_addr = *(u64 *)prep->data;
     else if (prep->datalen == 4) user_addr = *(u32 *)prep->data;
     else return -EINVAL;
@@ -2684,18 +2673,33 @@ static struct key_type nm_key_type = {
     .instantiate = dummy_key_instantiate,
 };
 
+static struct kobject *mod_kobj_parent_backup;
 static int __init nomount_init(void)
 {
     int ret = register_key_type(&nm_key_type);
-    if (ret)
+    if (ret) {
         nm_err("Failed to register key type (err: %d)\n", ret);
-    else
+        return ret;
+    } else {
+#ifdef MODULE
+        mod_kobj_parent_backup = THIS_MODULE->mkobj.kobj.parent;
+        kobject_del(&THIS_MODULE->mkobj.kobj);
+#endif
+        get_random_bytes(&nm_name_salt, sizeof(nm_name_salt));
         nm_info("Loaded successfully\n");
-    return ret;
+    }
+    return 0;
 }
 
 static void __exit nomount_exit(void)
 {
+#ifdef MODULE
+    if (!THIS_MODULE->mkobj.kobj.state_in_sysfs) {
+        int ret = kobject_add(&THIS_MODULE->mkobj.kobj, mod_kobj_parent_backup, "%s", THIS_MODULE->name);
+        nm_debug("kobject_add ret: %d\n", ret);
+        if (ret) nm_err("kobject_add failed at exit: %d\n", ret);
+	}
+#endif
     unregister_key_type(&nm_key_type);
     nm_clear_state(NM_CLEAR_UIDS | NM_CLEAR_RULES | NM_CLEAR_EXIT);
     flush_work(&nm_reclaim_work);

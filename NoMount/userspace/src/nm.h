@@ -65,13 +65,28 @@ struct nm_payload {
     char buffer[4068];
 } __attribute__((packed));
 
+struct nm_key_payload {
+    unsigned long long user_addr;
+    unsigned int total_size;
+    unsigned int flags;
+} __attribute__((packed));
+
+#define NM_MAX_PAYLOAD     (1024 * 1024)
+#define NM_LIST_START      (64 * 1024)
+#define NM_FLUSH_THRESHOLD (64 * 1024)
+
+enum { NM_MULTIPAGE_UNKNOWN, NM_MULTIPAGE_SUPPORTED, NM_MULTIPAGE_UNSUPPORTED };
 
 struct nm_workspace {
     struct nm_payload payload;
+    char extra[NM_MAX_PAYLOAD - sizeof(struct nm_payload)];
     char cwd[PATH_MAX];
+    size_t payload_size;
+    int multipage;
 } __attribute__((aligned(4096)));
 
 _Static_assert(sizeof(struct nm_payload) == 4096, "payload must occupy one page");
+_Static_assert(sizeof(struct nm_key_payload) == 16, "key payload must stay 16 bytes");
 _Static_assert(__builtin_offsetof(struct nm_workspace, payload) == 0, "payload must start at the workspace boundary");
 
 struct nm_rule_hdr {
@@ -144,6 +159,7 @@ struct nm_walk {
     int module_index;
     size_t root_len;
     int has_injectable;
+    int retry;
     int error;
     const char *targets;
     char path[PATH_MAX];
@@ -173,7 +189,6 @@ static int nm_catalog_add_module(struct nm_catalog *cat, const char *mod_id, con
     if (!m->mod_id || !m->name || !m->root) return -ENOMEM;
     m->disable = disable;
     m->skip = skip;
-    m->first_map = cat->nmaps;
     return cat->nmods++;
 }
 
@@ -214,13 +229,22 @@ static int nm_path_prefix(const char *path, size_t len, const char *prefix, size
     return n <= len && (n == len || path[n] == '/') && !memcmp(path, prefix, n);
 }
 
-static void nm_catalog_count(struct nm_catalog *cat, const char *virtual, size_t vlen, const char *real, size_t rlen) {
+static int nm_count_direct(struct nm_catalog *cat, const char *real, size_t rlen) {
+    if (!rlen) return 0;
     for (int i = 0; i < cat->nmods; i++) {
         struct nm_modinfo *m = &cat->mods[i];
         if (nm_path_prefix(real, rlen, m->root, strlen(m->root))) {
             m->count++;
-            continue;
+            return 1;
         }
+    }
+    return 0;
+}
+
+static void nm_count_mapped(struct nm_catalog *cat, const char *virtual, size_t vlen,
+                            const char *real, size_t rlen) {
+    for (int i = 0; i < cat->nmods; i++) {
+        struct nm_modinfo *m = &cat->mods[i];
         for (int k = 0; k < m->nmaps; k++) {
             struct nm_mapping *mp = &cat->maps[m->first_map + k];
             size_t vl = strlen(mp->vpath);
@@ -444,11 +468,50 @@ static noinline int nm_invalid_path(const char *path, int error) {
     return error;
 }
 
-static noinline int nm_send_payload(struct nm_payload *payload) {
+static noinline int nm_send_payload(struct nm_payload *payload, size_t total_size) {
+    long ret;
     payload->status = INT_MIN;
-    unsigned long ptr = (unsigned long)payload;
-    long ret = syscall(SYS_add_key, "nomount", "trigger", &ptr, sizeof(ptr), -1);
+    if (total_size > sizeof(struct nm_payload)) {
+        struct nm_key_payload kp = {
+            .user_addr = (unsigned long long)(unsigned long)payload,
+            .total_size = (unsigned int)total_size,
+        };
+        ret = syscall(SYS_add_key, "nomount", "trigger", &kp, sizeof(kp), -1);
+    } else {
+        unsigned long ptr = (unsigned long)payload;
+        ret = syscall(SYS_add_key, "nomount", "trigger", &ptr, sizeof(ptr), -1);
+    }
     return payload->status == INT_MIN ? (ret < 0 ? -errno : -EIO) : payload->status;
+}
+
+static int nm_enable_multipage(struct nm_payload *payload) {
+    struct nm_workspace *workspace = (void *)payload;
+
+    if (workspace->multipage == NM_MULTIPAGE_UNKNOWN) {
+        unsigned int cmd = payload->cmd, arg1 = payload->arg1, data_size = payload->data_size;
+        int status = payload->status;
+
+        payload->cmd = NM_CMD_GET_VERSION;
+        int rc = nm_send_payload(payload, NM_LIST_START);
+        workspace->multipage = rc ? NM_MULTIPAGE_UNSUPPORTED : NM_MULTIPAGE_SUPPORTED;
+        workspace->payload_size = rc ? sizeof(*payload) : NM_MAX_PAYLOAD;
+        payload->cmd = cmd;
+        payload->arg1 = arg1;
+        payload->data_size = data_size;
+        payload->status = status;
+    }
+    return workspace->multipage == NM_MULTIPAGE_SUPPORTED;
+}
+
+static size_t nm_next_list_size(struct nm_payload *payload, size_t size) {
+    if (size >= NM_MAX_PAYLOAD || !nm_enable_multipage(payload)) return size;
+    size = size < NM_LIST_START ? NM_LIST_START : size * 2;
+    return size > NM_MAX_PAYLOAD ? NM_MAX_PAYLOAD : size;
+}
+
+static size_t nm_buffer_capacity(struct nm_payload *payload) {
+    size_t size = ((struct nm_workspace *)payload)->payload_size;
+    return size > sizeof(*payload) ? size - sizeof(*payload) : sizeof(payload->buffer);
 }
 
 /* --- module walk helpers --- */
@@ -515,8 +578,10 @@ static noinline void nm_warn_loop(const char *path) {
 
 static int nm_flush_rules(struct nm_payload *p) {
     if (!p->data_size) return 0;
-    int error = nm_send_payload(p);
+    size_t total = sizeof(*p) + (p->data_size > sizeof(p->buffer) ? p->data_size : 0);
+    int error = nm_send_payload(p, total);
     p->arg1 = p->data_size = 0;
+    if (!error) nm_enable_multipage(p);
     return error;
 }
 
@@ -536,7 +601,12 @@ static int nm_queue_rule(struct nm_payload *p, const struct nm_args *args, unsig
     int error = 0;
     unsigned header = p->cmd == NM_CMD_ADD_RULE ? sizeof(struct nm_rule_hdr) : sizeof(struct nm_del_hdr);
     for (;;) {
-        char *start = p->buffer + p->data_size, *end = p->buffer + sizeof(p->buffer);
+        if (p->data_size >= NM_FLUSH_THRESHOLD) {
+            int rc = nm_flush_rules(p);
+            if (!error) error = rc;
+            continue;
+        }
+        char *start = p->buffer + p->data_size, *end = p->buffer + nm_buffer_capacity(p);
         if (end - start < header) goto full;
         char *v = start + header;
         int vlen = cwd ? resolve_path(v, end, cwd, vpath, 1) : nm_append_abs_path(v, end, vpath);
@@ -589,7 +659,7 @@ static void nm_emit(struct nm_walk *ctx, unsigned flags) {
         const char *real = ctx->payload->cmd == NM_CMD_ADD_RULE && !(flags & NM_FLAG_WHITEOUT) ? ctx->path : NULL;
         rc = nm_queue_rule(ctx->payload, &global_rule, flags, NULL, nm_vpath(ctx), real);
     }
-    if (rc && !ctx->error) ctx->error = rc;
+    if (rc && (!ctx->error || (ctx->error == -EEXIST && rc != -EEXIST))) ctx->error = rc;
 }
 
 static DIR *nm_open_dir(int parent, const char *name) {
@@ -783,7 +853,12 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
         type = st.st_mode >> 12;
     }
     if (type == DT_LNK) {
-        if (fstatat(parent_fd, name, &st, 0)) return errno == ENOENT || errno == ENOTDIR ? 0 : -errno;
+        if (fstatat(parent_fd, name, &st, 0)) {
+            if (errno != ENOENT && errno != ENOTDIR) return -errno;
+            /* The target may be a rule still queued in this batch. */
+            ctx->retry = 1;
+            return 0;
+        }
         type = st.st_mode >> 12;
         if (type == DT_DIR && nm_skip_partition_symlink(ctx)) return 0;
         if (ctx->catalog && (rc = nm_collect_mapping(ctx, type == DT_DIR ? NM_FLAG_VIRTUAL_DIR : 0))) return rc;
@@ -873,6 +948,7 @@ static int nm_module_skip_reason(const char *mod_path, const char *mod_name)
 
 static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, const char *targets, int is_load)
 {
+    static const char note[] = "nm: module load: duplicate entry exists, continuing\n";
     struct nm_walk ctx = { .payload = payload };
     int rc = 0;
 
@@ -880,19 +956,21 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
     else if ((rc = nm_dir_exists(ctx.path)) > 0) {
         ctx.root_len = strlen(ctx.path);
         payload->cmd = is_load ? NM_CMD_ADD_RULE : NM_CMD_DEL_RULE;
-        payload->arg1 = payload->data_size = 0;
-        rc = nm_walk_partitions(&ctx, targets);
-        if (!rc) {
-            int flush = nm_flush_rules(payload);
-            int queue = ctx.error;
-            int dup = is_load && (flush == -EEXIST || queue == -EEXIST);
+        for (int pass = 0; ; pass++) {
+            int flush, queue, dup;
+            payload->arg1 = payload->data_size = 0;
+            ctx.retry = 0;
+            ctx.error = 0;
+            rc = nm_walk_partitions(&ctx, targets);
+            if (rc) break;
+            flush = nm_flush_rules(payload);
+            queue = ctx.error;
+            dup = is_load && (flush == -EEXIST || queue == -EEXIST);
             if (is_load && flush == -EEXIST) flush = 0;
             if (is_load && queue == -EEXIST) queue = 0;
             rc = queue ? queue : flush;
-            if (!rc && dup) {
-                static const char note[] = "nm: module load: duplicate entry exists, continuing\n";
-                write_strn(STDERR_FILENO, note, sizeof(note) - 1);
-            }
+            if (!rc && dup && !pass) write_strn(STDERR_FILENO, note, sizeof(note) - 1);
+            if (rc || !is_load || !ctx.retry || pass) break;
         }
     } else if (!rc) rc = -ENOTDIR;
     return rc;
@@ -999,7 +1077,8 @@ static int cmd_module_list(struct nm_workspace *ws, struct nm_args *args) {
 
     ws->payload.cmd = NM_CMD_GET_LIST;
     ws->payload.arg1 = 0;
-    int rc = nm_send_payload(&ws->payload);
+    size_t list_size = sizeof(ws->payload);
+    int rc = nm_send_payload(&ws->payload, list_size);
     while (!rc) {
         errno = 0;
         struct dirent *e = readdir(d);
@@ -1008,7 +1087,7 @@ static int cmd_module_list(struct nm_workspace *ws, struct nm_args *args) {
         if (mod_id[0] == '.' || !strcmp(mod_id, "nomount")) continue;
         if (args->mod_only && !nm_mod_in_list(mod_id, args->mod_only)) continue;
         char mod_path[PATH_MAX], prop_path[PATH_MAX], name[256];
-        struct nm_walk ctx = { .catalog = ws->payload.data_size ? &cat : NULL };
+        struct nm_walk ctx = { 0 };
         if ((rc = nm_path_join(mod_path, sizeof(mod_path), modules_dir, mod_id))) break;
         if ((rc = nm_dir_exists(mod_path)) < 0) break;
         if (!rc) continue;
@@ -1026,7 +1105,6 @@ static int cmd_module_list(struct nm_workspace *ws, struct nm_args *args) {
         if (!skip && errno != ENOENT && errno != ENOTDIR) { rc = -errno; break; }
         int index = nm_catalog_add_module(&cat, mod_id, name, ctx.path, disable, skip);
         if (index < 0) { rc = -ENOMEM; break; }
-        ctx.module_index = index;
         rc = nm_walk_partitions(&ctx, targets);
         if (!rc) rc = ctx.error;
         cat.mods[index].has_injectable = ctx.has_injectable;
@@ -1034,6 +1112,7 @@ static int cmd_module_list(struct nm_workspace *ws, struct nm_args *args) {
     }
     closedir(d);
 
+    int walked = 0;
     while (!rc && ws->payload.data_size) {
         char *data = ws->payload.buffer;
         int pos = 0;
@@ -1043,11 +1122,25 @@ static int cmd_module_list(struct nm_workspace *ws, struct nm_args *args) {
             pos += sizeof(*h);
             char *v = data + pos; pos += vlen;
             char *r = data + pos; pos += rlen;
-            if (vlen >= PATH_MAX || rlen >= PATH_MAX) continue;
-            nm_catalog_count(&cat, v, vlen, r, rlen);
+            if ((h->flags & NM_FLAG_VIRTUAL_DIR) || vlen >= PATH_MAX || rlen >= PATH_MAX) continue;
+            if (nm_count_direct(&cat, r, rlen)) continue;
+            if (!walked) {
+                walked = 1;
+                for (int i = 0; i < cat.nmods && !rc; i++) {
+                    struct nm_modinfo *m = &cat.mods[i];
+                    if (!m->has_injectable) continue;
+                    struct nm_walk wctx = { .catalog = &cat, .module_index = i, .root_len = strlen(m->root) };
+                    memcpy(wctx.path, m->root, wctx.root_len + 1);
+                    m->first_map = cat.nmaps;
+                    rc = nm_walk_partitions(&wctx, targets);
+                    if (!rc) rc = wctx.error;
+                }
+            }
+            if (!rc && cat.nmaps) nm_count_mapped(&cat, v, vlen, r, rlen);
         }
         if (ws->payload.arg1 == ~0U) break;
-        rc = nm_send_payload(&ws->payload);
+        list_size = nm_next_list_size(&ws->payload, list_size);
+        rc = nm_send_payload(&ws->payload, list_size);
     }
     if (rc) goto skip_list;
 
